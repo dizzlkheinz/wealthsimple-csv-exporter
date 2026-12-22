@@ -1,6 +1,6 @@
 {
 	"name": "wealthsimple-csv-exporter",
-	"version": "0.3.0",
+	"version": "0.4.0",
 	"description": "![Version](https://img.shields.io/badge/version-0.1.0-green.svg)\r ![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)",
 	"main": "wealthsimple_csv_export_bookmarklet.js",
 	"scripts": {

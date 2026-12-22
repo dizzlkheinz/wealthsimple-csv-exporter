@@ -2,22 +2,21 @@
 javascript: (() => {
 	/*
 	 * Wealthsimple Transaction Export Bookmarklet
-	 * Version: 0.3.0
+	 * Version: 0.4.0
 	 * Features:
 	 * - Exports to CSV (Date, Payee, Amount)
 	 * - Formats Date as YYYY-MM-DD (compatible with YNAB/Excel)
 	 * - Skips "Pending" transactions
-	 * - Handles "Today"/"Yesterday" and "Month D, YYYY" dates
-	 * - Locates the activity feed by structure (the element with the most
-	 *   "$… CAD" rows) instead of by <h2> tags or styled-component class
-	 *   names, so it survives Wealthsimple's frequent markup redesigns.
+	 * - Handles "Today"/"Yesterday" and standard dates
+	 * - Parses transaction rows directly from innerText (robust to DOM changes)
+	 * - Preserves distinct transactions even when their date, payee, and amount match
 	 */
 
 	function cleanAmount(str) {
 		// Normalize various minus/dash characters, remove commas, strip non-numeric
 		return parseFloat(
 			str
-				.replace(/[−–—―]/g, "-")
+				.replace(/[−\u2212\u2013\u2014]/g, "-")
 				.replace(/,/g, "")
 				.replace(/[^\d.-]/g, ""),
 		);
@@ -33,7 +32,11 @@ javascript: (() => {
 			date.setDate(today.getDate() - 1);
 		} else {
 			date = new Date(dateStr);
-			if (!/\d{4}/.test(dateStr)) date.setFullYear(today.getFullYear());
+			if (!/\d{4}/.test(dateStr)) {
+				date.setFullYear(today.getFullYear());
+				// Activity is never in the future, so a later date is from last year.
+				if (date > today) date.setFullYear(today.getFullYear() - 1);
+			}
 		}
 		const year = date.getFullYear();
 		const month = String(date.getMonth() + 1).padStart(2, "0");
@@ -41,82 +44,85 @@ javascript: (() => {
 		return `${year}-${month}-${day}`;
 	}
 
-	// A date header is "Today", "Yesterday", or "Month D" / "Month D, YYYY".
-	const DATE_RE = /^(Today|Yesterday|[A-Z][a-z]+ \d{1,2}(?:, \d{4})?)$/;
-	// A transaction block always shows its amount as "$… CAD".
-	const hasAmount = (t) => t.includes("CAD") && t.includes("$");
+	// Transaction buttons contain the payee and amount together on both the
+	// activity and account-details pages, without matching nested amount text.
+	const candidates = [...document.querySelectorAll("button")].filter(
+		(el) =>
+			el.innerText &&
+			el.innerText.includes("CAD") &&
+			el.innerText.includes("$") &&
+			!el.innerText.includes("Pending"),
+	);
 
-	// Find the feed without relying on tag names or CSS classes: it is the
-	// element that has the most direct children which look like transaction
-	// rows (each containing a "$… CAD" amount). Date headers sit between the
-	// rows as siblings and carry no amount, so they don't affect the count.
-	let feed = null;
-	let bestCount = 0;
-	for (const el of document.querySelectorAll("div")) {
-		let count = 0;
-		for (const child of el.children) {
-			if (hasAmount(child.innerText || "")) count++;
-		}
-		if (count > bestCount) {
-			bestCount = count;
-			feed = el;
-		}
-	}
-
-	if (!feed) {
-		alert(
-			"Could not find the activity feed.\n\n" +
-				"Make sure you are on the Activity page at my.wealthsimple.com/activity " +
-				"and have scrolled down to load some transactions.",
-		);
-		return;
-	}
+	// Matches date headers like "Today", "Yesterday", or "August 28, 2026"
+	// Month names are spelled out so payees like "Pizza 73" are not taken for dates.
+	const headingRegex =
+		/^(Today|Yesterday|(January|February|March|April|May|June|July|August|September|October|November|December) \d{1,2}(, \d{4})?)$/;
 
 	const rows = [];
-	const seen = new Set();
-	let currentDate = null;
 
-	for (const child of feed.children) {
-		const text = (child.innerText || "").trim();
+	function findDateForElement(el) {
+		let node = el;
+		while (node) {
+			// Check previous element siblings first
+			let sib = node.previousElementSibling;
+			while (sib) {
+				const h = sib.querySelector("h1, h2, h3, h4, h5, h6");
+				const text = h
+					? h.innerText.trim()
+					: sib.innerText && sib.innerText.trim();
+				if (text && headingRegex.test(text)) return formatDate(text);
+				sib = sib.previousElementSibling;
+			}
+			node = node.parentElement;
+		}
+		return null;
+	}
+
+	function isAmountOnlyLine(s) {
+		if (!s) return false;
+		s = s.trim();
+		return /^[-+−–—―]?\s*\$[\d,]+(?:\.\d{1,2})?\s*CAD$/i.test(s);
+	}
+
+	for (const el of candidates) {
+		const currentDate = findDateForElement(el);
+		if (!currentDate) continue;
+
+		const text = el.innerText && el.innerText.trim();
 		if (!text) continue;
 
-		// Date header: first line matches a date and the block has no amount.
-		const firstLine = text.split("\n")[0].trim();
-		if (DATE_RE.test(firstLine) && !hasAmount(text)) {
-			currentDate = formatDate(firstLine);
-			continue;
-		}
-
-		// Transaction row: needs a known date, an amount, and must not be Pending.
-		if (!currentDate || !hasAmount(text) || /pending/i.test(text)) continue;
-
-		// innerText layout: "Payee\n\nType\n\nAccount\n\nAmount CAD"
 		const parts = text
-			.split("\n")
+			.split(/\n+/)
 			.map((s) => s.trim())
 			.filter(Boolean);
+		// Skip elements that are just the amount (they cause duplicate rows).
+		if (parts.length === 1 && isAmountOnlyLine(parts[0])) continue;
+
 		const payee = parts[0];
-		const amountPart = parts.find((p) => p.includes("CAD") && p.includes("$"));
+		// If the first line is itself a date header, skip — it's not a transaction
+		if (headingRegex.test(payee) || isAmountOnlyLine(payee)) continue;
+		const amountPart = parts.find(isAmountOnlyLine);
 		if (!payee || !amountPart) continue;
 
 		const amount = cleanAmount(amountPart);
 		if (Number.isNaN(amount)) continue;
 
-		const uid = currentDate + payee + amount;
-		if (!seen.has(uid)) {
-			seen.add(uid);
-			rows.push(
-				[currentDate, `"${payee.replace(/"/g, '""')}"`, amount].join(","),
-			);
-		}
+		rows.push(
+			[currentDate, `"${payee.replace(/"/g, '""')}"`, amount].join(","),
+		);
 	}
 
 	if (rows.length === 0) {
 		const url = window.location.href;
+		const dollarCount = (document.body.innerText.match(/\$/g) || []).length;
 		let msg = "No completed transactions found.\n\n";
 		if (!url.includes("wealthsimple.com")) {
 			msg +=
 				"You don't appear to be on Wealthsimple.\nNavigate to my.wealthsimple.com/activity first.";
+		} else if (dollarCount === 0) {
+			msg +=
+				"No dollar amounts found on page.\nMake sure you're on the Activity page.";
 		} else {
 			msg +=
 				"Tip: Scroll down to load more transactions before clicking.\n\n" +
